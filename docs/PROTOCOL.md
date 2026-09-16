@@ -30,7 +30,7 @@ wrong peer MAC before processing. Oversized CDC input discards through delimiter
 | 4 | READY | Empty. START accepted only after released HID report completion. |
 | 5 | STATE | u8 modifiers + 32-byte usage bitmap (bit u = HID usage u; modifier usages represented only in modifier byte). |
 | 6 | ACK | Empty normally; u64 B HID-completion microseconds when debug enabled. Sequence is highest contiguous successfully completed transition. |
-| 7 | HEARTBEAT | Empty. Valid only for active session/epoch. |
+| 7 | HEARTBEAT | Empty. A renews the matching START session's lease; B accepts it only after READY. |
 | 8 | STOP | Empty. Release and invalidate active session. |
 | 9 | DEBUG | u8 enabled, 0 or 1. A forwards current setting to B. |
 | 10 | LEDS | u8 target lock LEDs. B → A → app. |
@@ -63,8 +63,11 @@ ahead packet gets the last cumulative ACK; an already completed duplicate gets
 that ACK again. Never ACK an uncompleted HID transfer or emit duplicate reports.
 Maintain the full bitmap even though USB v1 uses a boot-compatible 6KRO report.
 
-Linux emits HEARTBEAT every 50 ms only while capture remains authorized. A emits
-radio heartbeats only while the controller lease is valid (150 ms). B releases
+Linux emits HEARTBEAT every 50 ms while capture remains authorized, including
+the bounded START/READY handshake. START opens A's 150 ms lease before READY;
+heartbeats keep that lease alive during the app's 250 ms handshake deadline.
+A forwards radio heartbeats only while the controller lease is valid (150 ms).
+B ignores handshake heartbeats until its session is active. B releases
 and invalidates after 250 ms without valid liveness, or after 250 ms without
 progress on an outstanding transition. Heartbeats cannot extend a progress fault.
 Queue overflow fails closed; do not coalesce or silently discard transitions.

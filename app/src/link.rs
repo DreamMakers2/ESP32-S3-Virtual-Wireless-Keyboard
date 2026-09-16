@@ -330,6 +330,7 @@ fn run(
                         next_sequence = 1;
                         start_pending = true;
                         start_sent = None;
+                        heartbeat_at = now;
                         start_deadline = Some(now + Duration::from_millis(250));
                         start_is_recovery = recovery_pending;
                         recovery_deadline = None;
@@ -387,7 +388,11 @@ fn run(
                 }
                 hello_at = now;
             }
-            if capturing && now.duration_since(heartbeat_at) >= Duration::from_millis(50) {
+            // START already opens A's 150 ms lease; READY may take up to 250 ms.
+            // Keep that lease alive while the bounded handshake is still pending.
+            if (capturing || start_pending)
+                && now.duration_since(heartbeat_at) >= Duration::from_millis(50)
+            {
                 if !send_or_drop(
                     &mut port,
                     &path,
@@ -1563,5 +1568,165 @@ mod tests {
             !gate.load(Ordering::Acquire),
             "activation timeout must revoke input authorization"
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn recovery_start_renews_heartbeat_lease_until_delayed_ready() {
+        use serialport::SerialPort;
+
+        let (mut remote, local) = serialport::TTYPort::pair().unwrap();
+        let path = local.name().unwrap();
+        drop(local);
+        remote.set_timeout(Duration::from_millis(10)).unwrap();
+
+        let (commands, command_rx) = mpsc::channel();
+        let (events, event_rx) = mpsc::channel();
+        let gate = Arc::new(AtomicBool::new(false));
+        let lease = Arc::new(AtomicU64::new(0));
+        let anchor = Instant::now();
+        let worker = {
+            let gate = gate.clone();
+            let lease = lease.clone();
+            thread::spawn(move || run(path, false, command_rx, events, gate, lease, anchor))
+        };
+
+        let mut decoder = CdcDecoder::default();
+        let mut initial_capture = false;
+        let mut recovery_waiting = false;
+        let mut generation_two_begun = false;
+        let mut recovery_start = None;
+        let mut recovery_ready_at = None;
+        let mut heartbeat_deadline = None;
+        let mut recovery_session = 0;
+        let mut heartbeat_count = 0;
+        let mut start_sessions = Vec::new();
+        let mut early_heartbeats = Vec::new();
+        let mut error_three_sent = false;
+        let mut errors = Vec::new();
+        let mut authorized_generation = None;
+        let deadline = Instant::now() + Duration::from_secs(4);
+
+        while Instant::now() < deadline && authorized_generation != Some(2) {
+            let now = Instant::now();
+            if gate.load(Ordering::Acquire) {
+                lease.store(anchor.elapsed().as_millis() as u64, Ordering::Release);
+            }
+
+            let mut buf = [0; 256];
+            if let Ok(count) = remote.read(&mut buf) {
+                for &byte in &buf[..count] {
+                    if let Some(Ok(packet)) = decoder.push(byte) {
+                        let reply = match packet.kind {
+                            MessageType::Hello => {
+                                let mut payload = vec![0; 16];
+                                payload[0] = 1;
+                                Some(Packet::new(
+                                    MessageType::Status,
+                                    0,
+                                    if initial_capture { 5 } else { 4 },
+                                    0,
+                                    payload,
+                                ))
+                            }
+                            MessageType::Start if !generation_two_begun => {
+                                start_sessions.push((packet.session, packet.epoch));
+                                Some(Packet::new(
+                                    MessageType::Ready,
+                                    packet.session,
+                                    4,
+                                    0,
+                                    vec![],
+                                ))
+                            }
+                            MessageType::Start if recovery_start.is_none() => {
+                                start_sessions.push((packet.session, packet.epoch));
+                                recovery_start = Some(now);
+                                recovery_ready_at = Some(now + Duration::from_millis(200));
+                                heartbeat_deadline = Some(now + Duration::from_millis(150));
+                                recovery_session = packet.session;
+                                None
+                            }
+                            MessageType::Heartbeat => {
+                                if !start_sessions.contains(&(packet.session, packet.epoch)) {
+                                    early_heartbeats.push((packet.session, packet.epoch));
+                                }
+                                if packet.session == recovery_session && packet.epoch == 5 {
+                                    heartbeat_count += 1;
+                                    heartbeat_deadline = Some(now + Duration::from_millis(150));
+                                }
+                                None
+                            }
+                            _ => None,
+                        };
+                        if let Some(reply) = reply {
+                            remote.write_all(&reply.encode_cdc().unwrap()).unwrap();
+                        }
+                    }
+                }
+            }
+
+            let now = Instant::now();
+            if !error_three_sent && heartbeat_deadline.is_some_and(|until| now >= until) {
+                error_three_sent = true;
+                let error = Packet::new(MessageType::Error, recovery_session, 5, 0, vec![3, 0]);
+                remote.write_all(&error.encode_cdc().unwrap()).unwrap();
+            }
+            if recovery_ready_at.is_some_and(|ready_at| now >= ready_at) {
+                recovery_ready_at = None;
+                let ready = Packet::new(MessageType::Ready, recovery_session, 5, 0, vec![]);
+                remote.write_all(&ready.encode_cdc().unwrap()).unwrap();
+            }
+
+            for event in event_rx.try_iter() {
+                match event {
+                    LinkEvent::State(LinkState::Connected) if !initial_capture => {
+                        gate.store(true, Ordering::Release);
+                        commands.send(LinkCommand::Begin { generation: 1 }).unwrap();
+                    }
+                    LinkEvent::CaptureAuthorized { generation: 1, .. } => {
+                        initial_capture = true;
+                    }
+                    LinkEvent::State(LinkState::TargetUsbUnavailable) if initial_capture => {
+                        recovery_waiting = true;
+                        gate.store(false, Ordering::Release);
+                    }
+                    LinkEvent::State(LinkState::Connected)
+                        if recovery_waiting && !generation_two_begun =>
+                    {
+                        generation_two_begun = true;
+                        gate.store(true, Ordering::Release);
+                        commands.send(LinkCommand::Begin { generation: 2 }).unwrap();
+                    }
+                    LinkEvent::CaptureAuthorized { generation, .. } => {
+                        authorized_generation = Some(generation);
+                    }
+                    LinkEvent::State(LinkState::Error(detail)) => errors.push(detail),
+                    _ => {}
+                }
+            }
+        }
+
+        commands.send(LinkCommand::Shutdown).unwrap();
+        worker.join().unwrap();
+
+        assert!(initial_capture, "initial capture never completed");
+        assert!(recovery_waiting, "changed epoch did not start USB recovery");
+        assert!(generation_two_begun, "recovery did not begin generation 2");
+        assert!(recovery_start.is_some(), "generation 2 never sent START");
+        assert!(
+            early_heartbeats.is_empty(),
+            "heartbeat preceded START for sessions: {early_heartbeats:?}"
+        );
+        assert!(
+            heartbeat_count >= 2,
+            "pending recovery START did not renew the 150 ms heartbeat lease"
+        );
+        assert!(
+            !error_three_sent,
+            "fake target USB lease expired before delayed READY"
+        );
+        assert_eq!(authorized_generation, Some(2));
+        assert!(errors.is_empty(), "unexpected errors: {errors:?}");
     }
 }
