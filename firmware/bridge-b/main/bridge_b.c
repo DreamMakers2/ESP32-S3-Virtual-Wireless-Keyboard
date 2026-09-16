@@ -158,11 +158,9 @@ static void build_boot_report(const bridge_key_state_t *keys,uint8_t report[8]) 
 }
 
 static void handle_radio(const bridge_packet_t *p, void *context) {
-    (void)context; bool status=false, ready=false, ack=false, reply=false;
+    (void)context; uint32_t now=now_ms(); bool status=false, ready=false, ack=false, reply=false;
     uint64_t capture=0, capture_epoch=0; uint32_t ack_sequence=0; bool debug=false; bridge_packet_t sync_reply;
     lock_state();
-    /* Sample under the mutex: another task may have just renewed a timer. */
-    uint32_t now=now_ms();
     if (p->type==BRIDGE_HELLO && p->payload_len==0) { host_hello_seen=true; last_host_hello_ms=now; status=true; }
     else if (p->type==BRIDGE_DEBUG && p->payload_len==1 && p->payload[0]<=1) { debug_enabled=p->payload[0]; }
     else if (p->type==BRIDGE_START && p->payload_len==0 && p->session && p->epoch==epoch && usb_ready()) {
@@ -193,10 +191,8 @@ static void handle_radio(const bridge_packet_t *p, void *context) {
 static void watchdog_task(void *ignored) {
     (void)ignored;
     for (;;) {
-        bridge_session_state_t state; bool error=false, reconnect=false, paused=false;
+        uint32_t now=now_ms(); bridge_session_state_t state; bool error=false, reconnect=false, paused=false;
         lock_state();
-        /* Sample under the mutex: another task may have just renewed a timer. */
-        uint32_t now=now_ms();
         if (reconnect_pending && (uint32_t)(now-disconnected_ms)>=100) {
             reconnect_pending=false; reconnect=true;
         }
