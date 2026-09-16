@@ -66,6 +66,9 @@ Maintain the full bitmap even though USB v1 uses a boot-compatible 6KRO report.
 Linux emits HEARTBEAT every 50 ms while capture remains authorized, including
 the bounded START/READY handshake. START opens A's 150 ms lease before READY;
 heartbeats keep that lease alive during the app's 250 ms handshake deadline.
+Firmware samples the current time under its state mutex before renewing or
+checking timers, so concurrent updates cannot look expired through unsigned
+subtraction of a stale timestamp.
 A forwards radio heartbeats only while the controller lease is valid (150 ms).
 B ignores handshake heartbeats until its session is active. B releases
 and invalidates after 250 ms without valid liveness, or after 250 ms without

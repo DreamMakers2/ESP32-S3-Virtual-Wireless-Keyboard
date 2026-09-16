@@ -88,8 +88,9 @@ static bool queue_state_locked(const bridge_packet_t *packet) {
     pending[pending_count++]=(pending_t){.packet=*packet,.sent_ms=now_ms(),.queued_ms=now_ms()}; bridge_radio_send(packet); return true;
 }
 static void handle_cdc_packet(const bridge_packet_t *p, uint32_t generation) {
-    uint32_t now=now_ms();
     lock_state();
+    /* Sample under the mutex: another task may have just renewed a timer. */
+    uint32_t now=now_ms();
     if (generation!=atomic_load(&cdc_generation) || atomic_load(&usb_recovering) || !atomic_load(&usb_attached)) { unlock_state(); return; }
     if (p->type==BRIDGE_HELLO && p->payload_len==0) { app_hello_seen=true; last_app_hello_ms=now; bridge_packet_t q; bridge_packet_init(&q,BRIDGE_HELLO,0,0,0); bridge_radio_send(&q); unlock_state(); return; }
     if (p->type==BRIDGE_DEBUG && p->payload_len==1 && p->payload[0]<=1) { debug_enabled=p->payload[0]; bridge_radio_send(p); unlock_state(); return; }
@@ -174,8 +175,10 @@ static void usb_event(tinyusb_event_t *event, void *arg) {
     if (event->id==TINYUSB_EVENT_DETACHED) (void)xQueueReset(cdc_rx_queue);
 }
 static void control_task(void *ignored) {
-    (void)ignored; for (;;) { uint32_t now=now_ms();
+    (void)ignored; for (;;) {
         lock_state();
+        /* Sample under the mutex: another task may have just renewed a timer. */
+        uint32_t now=now_ms();
         bool reconnect=false;
         if (reconnect_pending && (uint32_t)(now-disconnected_ms)>=100) { reconnect_pending=false; reconnect=true; }
         if (peer_ready && now-last_status_ms>HOST_HELLO_TIMEOUT_MS) { peer_ready=false; if (active_session) { send_error_locked(BRIDGE_ERROR_TIMEOUT); stop_capture_locked(true); } }
